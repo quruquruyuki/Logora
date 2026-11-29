@@ -287,19 +287,57 @@ async function summarize(body: any) {
       },
       body: JSON.stringify({
         model: sm,
-        max_tokens: 8000,
-        messages: [{ role: "user", content: user }],
+        max_tokens: 16000,
+        // 結果は「ツールの入力」として受け取る。APIが正しいJSONに整えて返すので、長い商談でも形式が崩れない
+        tools: [{ name: "save_note", description: "まとめたノートを保存する。指示されたJSONの項目をそのまま入力にする", input_schema: { type: "object", additionalProperties: true } }],
+        tool_choice: { type: "tool", name: "save_note" },
+        messages: [{ role: "user", content: user + "\n\n上のJSONの項目を save_note ツールの入力として渡してください。" }],
       }),
     });
     const d = await r.json();
     if (!r.ok) throw new Error(`Claude: ${d.error?.message ?? r.status}`);
-    raw = (d.content ?? []).map((c: any) => c.text ?? "").join("");
     usd = usdOf(sm, d.usage?.input_tokens ?? 0, d.usage?.output_tokens ?? 0);
+    const tool = (d.content ?? []).find((c: any) => c.type === "tool_use");
+    if (d.stop_reason === "max_tokens") throw new Error("まとめが長すぎて途中で切れました。もう一度押すか、精度を「標準」にしてください");
+    if (tool?.input && typeof tool.input === "object" && Object.keys(tool.input).length) {
+      // 配列などが文字列のまま入ってきたときは中身を読み直す
+      const x: any = { ...tool.input };
+      for (const [k, v] of Object.entries(x)) if (typeof v === "string" && /^\s*[\[{]/.test(v)) { try { x[k] = JSON.parse(v); } catch { /* そのまま */ } }
+      return { result: x, usd };
+    }
+    raw = (d.content ?? []).map((c: any) => c.text ?? "").join("");
   }
 
-  const m = raw.match(/\{[\s\S]*\}/);
+  return { result: parseLoose(raw), usd };
+}
+
+// AIの返したJSONが少し崩れていても読めるようにする
+function parseLoose(raw: string) {
+  const m = raw.replace(/```(?:json)?/g, "").match(/\{[\s\S]*\}/);
   if (!m) throw new Error("議事録の形式で返ってきませんでした");
-  return { result: JSON.parse(m[0]), usd };
+  try { return JSON.parse(m[0]); } catch { /* 下で直して再挑戦 */ }
+  // 文字列の中の改行・閉じていない引用符、末尾の余分なカンマを直す
+  let out = "", inStr = false;
+  const t = m[0];
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (inStr) {
+      if (c === "\\") { out += c + (t[++i] ?? ""); continue; }
+      if (c === "\n") { out += "\\n"; continue; }
+      if (c === '"') {
+        const rest = t.slice(i + 1).match(/^\s*(.)/)?.[1] ?? "";
+        if (rest && !",:}]".includes(rest)) { out += '\\"'; continue; } // 文中の " はエスケープする
+        inStr = false;
+      }
+      out += c;
+    } else {
+      if (c === '"') inStr = true;
+      out += c;
+    }
+  }
+  out = out.replace(/,\s*([}\]])/g, "$1");
+  try { return JSON.parse(out); }
+  catch (e) { throw new Error("まとめの形式が崩れていました。もう一度押してください（" + (e as Error).message + "）"); }
 }
 
 // ---------- Notion保存 ----------
