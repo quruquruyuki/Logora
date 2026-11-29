@@ -278,23 +278,30 @@ async function summarize(body: any) {
     const u = d.usageMetadata ?? {};
     usd = usdOf(sm, u.promptTokenCount ?? 0, (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0));
   } else {
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "x-api-key": env("ANTHROPIC_API_KEY"),
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        model: sm,
-        max_tokens: 16000,
-        // 結果は「ツールの入力」として受け取る。APIが正しいJSONに整えて返すので、長い商談でも形式が崩れない
-        tools: [{ name: "save_note", description: "まとめたノートを保存する。指示されたJSONの項目をそのまま入力にする", input_schema: { type: "object", additionalProperties: true } }],
-        tool_choice: { type: "tool", name: "save_note" },
-        messages: [{ role: "user", content: user + "\n\n上のJSONの項目を save_note ツールの入力として渡してください。" }],
-      }),
-    });
-    const d = await r.json();
+    // 結果は「ツールの入力」として受け取る（APIが正しいJSONに整えて返すので、長い商談でも形式が崩れない）。
+    // 強制指定（tool_choice: tool）に対応しないモデルがあるので auto で頼み、ツールが使えなければ普通の文章で受け取る
+    const callClaude = async (useTool: boolean) => {
+      const r = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "x-api-key": env("ANTHROPIC_API_KEY"),
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: sm,
+          max_tokens: 16000,
+          ...(useTool ? {
+            tools: [{ name: "save_note", description: "まとめたノートを保存する。指示されたJSONの項目をそのまま入力にする", input_schema: { type: "object", additionalProperties: true } }],
+            tool_choice: { type: "auto" },
+          } : {}),
+          messages: [{ role: "user", content: useTool ? user + "\n\n文章では答えず、上のJSONの項目を save_note ツールの入力として渡してください。" : user }],
+        }),
+      });
+      return { r, d: await r.json() };
+    };
+    let { r, d } = await callClaude(true);
+    if (!r.ok && /tool/i.test(d.error?.message ?? "")) ({ r, d } = await callClaude(false));
     if (!r.ok) throw new Error(`Claude: ${d.error?.message ?? r.status}`);
     usd = usdOf(sm, d.usage?.input_tokens ?? 0, d.usage?.output_tokens ?? 0);
     const tool = (d.content ?? []).find((c: any) => c.type === "tool_use");
