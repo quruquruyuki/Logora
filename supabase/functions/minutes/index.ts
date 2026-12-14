@@ -247,11 +247,25 @@ const VISIT_PROMPT = `以下は製薬会社のMRが医師と面談したとき�
   "veeva": "Veevaのコール記録にそのまま貼れる簡潔な記録文（200〜400字、体言止め・箇条書き可）"
 }`;
 
+const CUSTOM_PROMPT = `以下は録音の文字起こしです。利用者が「状況とまとめ方」で説明した場面と希望に合わせて、あとで見返して役立つノートを日本語で作ってください。
+見出しの立て方や分け方は、説明された状況と希望に一番合う形を自分で考えてください（例：社内ルールを教わった会話なら「ルール」「手順」「注意点・よくある間違い」「例」など）。
+文字起こしには聞き間違いが含まれることがあるので、文脈から自然な言葉に直してください。数値・固有名詞・決まりごとは話された内容をそのまま正確に残し、話されていないことは推測で足さないでください。
+次のJSONだけを出力してください（前後に説明文やコードブロックを付けない）:
+{
+  "title": "内容が分かる短いタイトル",
+  "genre": "仕事 / 勉強 / 家族 / 趣味 などのジャンルを1語で",
+  "summary": "3〜5文の要約",
+  "sections": [{"heading": "状況に合わせた見出し", "points": ["内容（具体的に。1項目1文程度）"]}],
+  "todos": [{"task": "自分がやること・確認すること（なければ空の配列）", "owner": "担当（不明なら空）", "due": "期限（不明なら空）"}]
+}`;
+
 async function summarize(body: any) {
   const { transcript, engine = "claude", model = "", memo = "", mode = "meeting", quality = "standard" } = body;
   if (!transcript) throw new Error("文字起こしが空です");
-  const prompt = mode === "seminar" ? SEMINAR_PROMPT : mode === "deal" ? DEAL_PROMPT : mode === "visit" ? VISIT_PROMPT : SUMMARY_PROMPT;
-  const user = `${prompt}${memo ? `\n\n補足メモ: ${memo}` : ""}\n\n--- 文字起こし ---\n${transcript}`;
+  const prompt = mode === "seminar" ? SEMINAR_PROMPT : mode === "deal" ? DEAL_PROMPT : mode === "visit" ? VISIT_PROMPT : mode === "custom" ? CUSTOM_PROMPT : SUMMARY_PROMPT;
+  if (mode === "custom" && !String(memo).trim()) throw new Error("カスタムは「状況とまとめ方」を書いてください");
+  const memoText = memo ? (mode === "custom" ? `\n\n--- 状況とまとめ方（利用者の説明。これに必ず合わせる） ---\n${memo}` : `\n\n補足メモ: ${memo}`) : "";
+  const user = `${prompt}${memoText}\n\n--- 文字起こし ---\n${transcript}`;
   let raw = "";
   let usd: number | null = null;
   const sm = model || (engine === "gemini"
@@ -512,7 +526,26 @@ async function saveVisit(body: any) {
   }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
 }
 
+// カスタム：議事録と同じデータベースに、AIが状況に合わせて立てた見出しで保存する
+async function saveCustom(body: any) {
+  const { result: x, transcript = "", date, duration = "", memo = "" } = body;
+  const blocks: any[] = [];
+  const meta = [`ジャンル: ${x.genre || "-"}`, "種類: カスタム", duration && `録音時間: ${duration}`].filter(Boolean).join("　");
+  blocks.push(para(meta));
+  if (memo) blocks.push(h2("状況"), ...chunk(memo).map(para));
+  blocks.push(h2("要約"), ...chunk(x.summary || "-").map(para));
+  const sections = x.sections ?? x.topics ?? [];
+  if (sections.length) blocks.push(...sections.flatMap((t: any) => [h2(t.heading || "内容"), ...(t.points ?? []).map(li)]));
+  if (x.todos?.length) blocks.push(h2("やること・確認すること"), ...todoBlocks(x.todos));
+  if (transcript) blocks.push(h2("文字起こし全文"), ...chunk(transcript).map(para));
+  return createPage(MINUTES_DS(), {
+    "名前": { title: rt(x.title || "ノート") },
+    "日付": { date: { start: date || new Date().toISOString().slice(0, 10) } },
+  }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
+}
+
 async function saveToNotion(body: any) {
+  if (body.mode === "custom") return saveCustom(body);
   if (body.mode === "seminar") return saveSeminar(body);
   if (body.mode === "visit") return saveVisit(body);
   if (body.mode === "deal") return saveDeal(body);

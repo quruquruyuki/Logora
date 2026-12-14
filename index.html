@@ -62,6 +62,7 @@
   .tag.sem { background:#e7f0fb; color:#1f5aa6; }
   .tag.deal { background:#fbf3db; color:#7a5a12; }
   .tag.visit { background:#e8f3ec; color:#2b593f; }
+  .tag.custom { background:#efe9f7; color:#5b3d8a; }
   .aeBox { background:#ffe2dd; color:#5d1715; border-radius:10px; padding:10px 12px; margin-top:12px; }
   dialog { border:none; border-radius:14px; padding:0; width:min(92vw,520px); max-height:85vh; }
   dialog::backdrop { background:rgba(0,0,0,.3); }
@@ -92,7 +93,7 @@
   <header><h1>議事録</h1><button class="icon" id="openSettings" aria-label="設定">⚙︎</button></header>
   <main>
     <div class="rec">
-      <div class="seg2" id="modeSeg"><button data-m="meeting">会議</button><button data-m="seminar">セミナー</button><button data-m="deal">商談</button></div><br>
+      <div class="seg2" id="modeSeg"><button data-m="meeting">会議</button><button data-m="seminar">セミナー</button><button data-m="deal">商談</button><button data-m="custom">カスタム</button></div><br>
       <button class="recbtn" id="recBtn" aria-label="録音"><span></span></button>
       <div class="timer" id="timer">00:00</div>
       <div id="recAlert" class="hidden" style="margin:8px auto;max-width:420px;background:#ffe2dd;color:#5d1715;border-radius:10px;padding:10px 12px;font-size:14px;line-height:1.5">
@@ -122,11 +123,11 @@
     <div class="card">
       <div id="dMeta" class="hint"></div>
       <label>種類</label>
-      <select id="dMode"><option value="meeting">会議（議事録）</option><option value="seminar">セミナー（セミナーノート）</option><option value="deal">商談（提案・見積もりの説明を受ける）</option></select>
+      <select id="dMode"><option value="meeting">会議（議事録）</option><option value="seminar">セミナー（セミナーノート）</option><option value="deal">商談（提案・見積もりの説明を受ける）</option><option value="custom">カスタム（状況を自分で説明する）</option></select>
       <label>まとめの精度</label>
       <select id="dQuality"><option value="standard">標準</option><option value="hq">高精度（料金は約2倍）</option></select>
       <label id="dMemoLabel">補足メモ</label>
-      <input id="dMemo">
+      <textarea id="dMemo" style="min-height:52px"></textarea>
       <div class="row">
         <button class="primary" id="runBtn">文字起こしして議事録を作る</button>
       </div>
@@ -144,6 +145,12 @@
       <label>議題と要点（「## 議題」の下に「- 要点」）</label><textarea id="rTopics" style="min-height:160px"></textarea>
       <label>決定事項（1行に1つ）</label><textarea id="rDecisions"></textarea>
       <label>ToDo（1行に1つ。「やること / 担当 / 期限」）</label><textarea id="rTodos"></textarea>
+      </div>
+      <div id="customFields">
+      <label>ジャンル</label><input id="cGenre">
+      <label>要約</label><textarea id="cSummary"></textarea>
+      <label>内容（「## 見出し」の下に「- 内容」）</label><textarea id="cSections" style="min-height:200px"></textarea>
+      <label>やること・確認すること（1行に1つ。「やること / 担当 / 期限」）</label><textarea id="cTodos"></textarea>
       </div>
       <div id="dealFields">
       <label>相手（会社名・担当者）</label><input id="kWho">
@@ -386,8 +393,8 @@ function applyDict(text) {
 const hintFor = mode => [mode==="seminar" ? S.hintSem : mode==="visit" ? [S.hint, S.hintSem].filter(Boolean).join("、") : S.hint, ...(S.dict||[]).map(d=>d.to)].filter(Boolean).join("、");
 
 // ===== 会議／セミナー =====
-const MODE_NAME = { meeting:"会議", seminar:"セミナー", deal:"商談", visit:"面談" };
-function paintMode() { if (!["meeting","seminar","deal"].includes(S.mode)) S.mode = "meeting"; document.querySelectorAll("#modeSeg button").forEach(b => b.classList.toggle("on", b.dataset.m===S.mode)); }
+const MODE_NAME = { meeting:"会議", seminar:"セミナー", deal:"商談", custom:"カスタム", visit:"面談" };
+function paintMode() { if (!["meeting","seminar","deal","custom"].includes(S.mode)) S.mode = "meeting"; document.querySelectorAll("#modeSeg button").forEach(b => b.classList.toggle("on", b.dataset.m===S.mode)); }
 document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = () => {
   S.mode = b.dataset.m; localStorage.setItem("minutes-settings", JSON.stringify(S)); paintMode();
 });
@@ -803,7 +810,7 @@ async function renderList() {
     const d = new Date(m.createdAt);
     const el = document.createElement("div"); el.className="item";
     const cls = m.status==="保存済み"?"ok":m.status==="エラー"?"ng":"";
-    el.innerHTML = `<div class="t"><b></b><small>${d.toLocaleDateString("ja-JP")} ${d.toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"})}${m.duration?"・"+fmt(m.duration):""}${m.cost?"・"+costLabel(m):""}</small></div>${modeOf(m)==="seminar"?'<span class="tag sem">セミナー</span>':modeOf(m)==="deal"?'<span class="tag deal">商談</span>':modeOf(m)==="visit"?'<span class="tag visit">面談</span>':""}<span class="tag ${cls}">${m.status}</span>`;
+    el.innerHTML = `<div class="t"><b></b><small>${d.toLocaleDateString("ja-JP")} ${d.toLocaleTimeString("ja-JP",{hour:"2-digit",minute:"2-digit"})}${m.duration?"・"+fmt(m.duration):""}${m.cost?"・"+costLabel(m):""}</small></div>${modeOf(m)==="seminar"?'<span class="tag sem">セミナー</span>':modeOf(m)==="deal"?'<span class="tag deal">商談</span>':modeOf(m)==="visit"?'<span class="tag visit">面談</span>':modeOf(m)==="custom"?'<span class="tag custom">カスタム</span>':""}<span class="tag ${cls}">${m.status}</span>`;
     el.querySelector("b").textContent = m.result?.title || m.title || "無題の録音";
     el.onclick = () => openDetail(m.id);
     $("list").appendChild(el);
@@ -871,14 +878,14 @@ function showMeta(n) {
 }
 
 function paintDetailMode() {
-  const md = modeOf(cur), sem = md==="seminar", deal = md==="deal", visit = md==="visit";
-  $("dMemoLabel").textContent = sem ? "補足メモ（演題・演者・主催など。まとめの精度が上がります）"
+  const md = modeOf(cur), sem = md==="seminar", deal = md==="deal", visit = md==="visit", custom = md==="custom";
+  $("dMemoLabel").textContent = custom ? "状況とまとめ方（必須。どんな場面か、何をまとめてほしいかを書いてください）" : sem ? "補足メモ（演題・演者・主催など。まとめの精度が上がります）"
     : deal ? "補足メモ（相手の会社・担当者、何の説明か、比べている相手など）"
     : visit ? "補足メモ（施設名・診療科・先生名、面談の目的など）" : "補足メモ（会議名・参加者など。要約の精度が上がります）";
-  $("dMemo").placeholder = sem ? "例：〇〇学会 ランチョンセミナー／△△大学 □□先生"
+  $("dMemo").placeholder = custom ? "例：後輩に報告書の書き方の社内ルールを教えてもらった会話。ルール・手順・注意点を、あとで見返して書けるように整理してほしい" : sem ? "例：〇〇学会 ランチョンセミナー／△△大学 □□先生"
     : deal ? "例：〇〇ホーム 再見積もりの説明／担当 奥田さん"
     : visit ? "例：〇〇病院 泌尿器科 山田先生／新規処方のお願い" : "例：〇〇病院 勉強会打ち合わせ／山田先生・佐藤さん";
-  $("meetFields").classList.toggle("hidden", sem || deal || visit); $("semFields").classList.toggle("hidden", !sem); $("dealFields").classList.toggle("hidden", !deal); $("visitFields").classList.toggle("hidden", !visit);
+  $("meetFields").classList.toggle("hidden", sem || deal || visit || custom); $("customFields").classList.toggle("hidden", !custom); $("semFields").classList.toggle("hidden", !sem); $("dealFields").classList.toggle("hidden", !deal); $("visitFields").classList.toggle("hidden", !visit);
   $("saveBtn").textContent = sem ? "Notionのセミナーノートに保存" : "Notionに保存";
 }
 $("dQuality").onchange = async () => { cur.quality = $("dQuality").value; await putMeeting(cur); };
@@ -904,6 +911,12 @@ function fillResult(r) {
     for (const [id,k] of [["vReaction","reaction"],["vUsage","usage"],["vRequests","requests"],["vNext","next"],["vAe","ae"]]) $(id).value = (r[k]||[]).join("\n");
     $("vVeeva").value = r.veeva||"";
     $("vAeBox").classList.toggle("hidden", !(r.ae||[]).length);
+    return;
+  }
+  if (modeOf(cur)==="custom") {
+    $("cGenre").value = r.genre||""; $("cSummary").value = r.summary||"";
+    $("cSections").value = (r.sections||r.topics||[]).map(t=>`## ${t.heading}\n`+(t.points||[]).map(p=>`- ${p}`).join("\n")).join("\n\n");
+    $("cTodos").value = (r.todos||[]).map(t=>[t.task,t.owner,t.due].filter(Boolean).join(" / ")).join("\n");
     return;
   }
   if (modeOf(cur)==="deal") {
@@ -945,6 +958,10 @@ function readResult() {
     return { title:$("rTitle").value.trim(), genre:"面談", doctor:$("vDoctor").value.trim(), summary:$("vSummary").value.trim(),
       topics:parseTopics($("vTopics").value), reaction:lines("vReaction"), usage:lines("vUsage"), requests:lines("vRequests"),
       next:lines("vNext"), ae:lines("vAe"), veeva:$("vVeeva").value.trim() };
+  }
+  if (modeOf(cur)==="custom") {
+    return { title:$("rTitle").value.trim(), genre:$("cGenre").value.trim(), summary:$("cSummary").value.trim(),
+      sections:parseTopics($("cSections").value), todos:readTodos(lines("cTodos")) };
   }
   if (modeOf(cur)==="deal") {
     return { title:$("rTitle").value.trim(), genre:"商談", counterpart:$("kWho").value.trim(), summary:$("kSummary").value.trim(),
@@ -1053,14 +1070,20 @@ async function summarizeNow() {
   $("dTitle").textContent = cur.result.title || "議事録"; fillResult(cur.result);
 }
 
+// カスタムは状況の説明がないと作れないので、お金がかかる前に止める
+function needMemo() {
+  if (modeOf(cur)!=="custom" || $("dMemo").value.trim()) return false;
+  toast("カスタムは「状況とまとめ方」を書いてから押してください", 3500); $("dMemo").focus(); return true;
+}
 $("runBtn").onclick = async () => {
+  if (needMemo()) return;
   if (cur.result && !confirm("文字起こしからやり直しますか？")) return;
   busy(true);
   try { await transcribeAll(!!cur.result); await summarizeNow(); }
   catch (e) { cur.status="エラー"; await putMeeting(cur); $("progText").textContent="エラー："+e.message+"（もう一度押すと続きから再開します）"; }
   busy(false);
 };
-$("resumBtn").onclick = async () => { busy(true); try { await summarizeNow(); } catch(e){ $("progText").textContent="エラー："+e.message; } busy(false); };
+$("resumBtn").onclick = async () => { if (needMemo()) return; busy(true); try { await summarizeNow(); } catch(e){ $("progText").textContent="エラー："+e.message; } busy(false); };
 
 const notionPageOf = m => m.notionPageId || (m.notionUrl || "").match(/([0-9a-f]{32})(?:[?#]|$)/i)?.[1] || "";
 $("saveBtn").onclick = async () => {
@@ -1069,7 +1092,7 @@ $("saveBtn").onclick = async () => {
   busy(true); $("saveBtn").textContent="保存中…";
   try {
     cur.result = readResult(); cur.dateTime = $("rDate").value || recDT(cur); cur.date = cur.dateTime.slice(0,10); cur.transcript = $("dTranscript").value.trim();
-    const d = await api({ action:"save", pageId, mode:modeOf(cur), result:cur.result, transcript:cur.transcript, date:notionDate(cur.dateTime), duration:cur.duration?fmt(cur.duration):"" });
+    const d = await api({ action:"save", pageId, mode:modeOf(cur), memo:cur.memo||"", result:cur.result, transcript:cur.transcript, date:notionDate(cur.dateTime), duration:cur.duration?fmt(cur.duration):"" });
     cur.notionUrl = d.url; cur.notionPageId = d.id; cur.status="保存済み"; await putMeeting(cur);
     $("notionLink").innerHTML = `<a href="${d.url}" target="_blank">Notionで開く</a>`; toast("Notionに保存しました");
   } catch (e) { toast("保存できませんでした："+e.message, 4000); }
