@@ -94,6 +94,10 @@
   <main>
     <div class="rec">
       <div class="seg2" id="modeSeg"><button data-m="meeting">会議</button><button data-m="seminar">セミナー</button><button data-m="deal">商談</button><button data-m="custom">カスタム</button></div><br>
+      <div id="homeMemoBox" class="hidden" style="max-width:520px;margin:4px auto 14px;text-align:left">
+        <label for="homeMemo" style="margin-top:0">状況とまとめ方（録音・読み込みの前に書いておくと、その記録に入ります）</label>
+        <textarea id="homeMemo" style="min-height:70px" placeholder="例：後輩に報告書の書き方の社内ルールを教えてもらった会話。ルール・手順・注意点を、あとで見返して自分で書けるように整理してほしい"></textarea>
+      </div>
       <button class="recbtn" id="recBtn" aria-label="録音"><span></span></button>
       <div class="timer" id="timer">00:00</div>
       <div id="recAlert" class="hidden" style="margin:8px auto;max-width:420px;background:#ffe2dd;color:#5d1715;border-radius:10px;padding:10px 12px;font-size:14px;line-height:1.5">
@@ -393,8 +397,14 @@ function applyDict(text) {
 const hintFor = mode => [mode==="seminar" ? S.hintSem : mode==="visit" ? [S.hint, S.hintSem].filter(Boolean).join("、") : S.hint, ...(S.dict||[]).map(d=>d.to)].filter(Boolean).join("、");
 
 // ===== 会議／セミナー =====
+// ホームの「状況とまとめ方」（カスタムのときだけ使う）。書きかけは端末に残す
+const homeMemo = () => S.mode==="custom" ? $("homeMemo").value.trim() : "";
+// 記録に入れたら空にして、次の録音に前の状況が残らないようにする
+const clearHomeMemo = () => { if (S.mode!=="custom") return; $("homeMemo").value = ""; try { localStorage.removeItem("minutes-home-memo"); } catch {} };
+try { $("homeMemo").value = localStorage.getItem("minutes-home-memo") || ""; } catch {}
+$("homeMemo").oninput = () => { try { localStorage.setItem("minutes-home-memo", $("homeMemo").value); } catch {} };
 const MODE_NAME = { meeting:"会議", seminar:"セミナー", deal:"商談", custom:"カスタム", visit:"面談" };
-function paintMode() { if (!["meeting","seminar","deal","custom"].includes(S.mode)) S.mode = "meeting"; document.querySelectorAll("#modeSeg button").forEach(b => b.classList.toggle("on", b.dataset.m===S.mode)); }
+function paintMode() { if (!["meeting","seminar","deal","custom"].includes(S.mode)) S.mode = "meeting"; $("homeMemoBox").classList.toggle("hidden", S.mode!=="custom"); document.querySelectorAll("#modeSeg button").forEach(b => b.classList.toggle("on", b.dataset.m===S.mode)); }
 document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = () => {
   S.mode = b.dataset.m; localStorage.setItem("minutes-settings", JSON.stringify(S)); paintMode();
 });
@@ -483,8 +493,8 @@ async function startRec() {
   try { stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true } }); }
   catch { return toast("マイクを使う許可が必要です"); }
   const now = new Date();
-  meeting = { id:"m"+now.getTime(), title:"", createdAt:now.toISOString(), duration:0, status:"録音中", source:"rec", mode:S.mode };
-  await putMeeting(meeting);
+  meeting = { id:"m"+now.getTime(), title:"", createdAt:now.toISOString(), duration:0, status:"録音中", source:"rec", mode:S.mode, memo:homeMemo() };
+  await putMeeting(meeting); clearHomeMemo();
   recording = true; gaps = []; gapStart = null; hiddenAt = null; lastData = Date.now(); watchTrack();
   segIdx=0; startAt=Date.now(); startSegment();
   if (actx) startMeter(stream);
@@ -673,7 +683,7 @@ async function importOne(f, k, n) {
   // 録音した日（ファイルの日時）を議事録の日付にする
   const rec = f.lastModified ? new Date(f.lastModified) : now;
   const recDate = `${rec.getFullYear()}-${String(rec.getMonth()+1).padStart(2,"0")}-${String(rec.getDate()).padStart(2,"0")}`;
-  const m = { id:"m"+now.getTime()+"-"+k, title:f.name.replace(/\.[^.]+$/,""), createdAt:now.toISOString(), date:recDate, recAt:rec.toISOString(), status:"未処理", mode:S.mode,
+  const m = { id:"m"+now.getTime()+"-"+k, title:f.name.replace(/\.[^.]+$/,""), createdAt:now.toISOString(), date:recDate, recAt:rec.toISOString(), status:"未処理", mode:S.mode, memo:homeMemo(),
     source: parts ? "import-split" : "import", duration: parts ? parts.reduce((a,p)=>a+p.seconds,0) : 0 };
   await putMeeting(m);
   if (parts) { for (let i=0;i<parts.length;i++) await addSegment({ meetingId:m.id, idx:i, blob:parts[i].blob, mime:"audio/mp3", text:null, name:`part${i+1}.mp3` }); }
@@ -690,6 +700,7 @@ $("importFile").onchange = async e => {
     if (id) ids.push(id); else failed.push(files[i].name);
   }
   busyHide(); try { await lock?.release(); } catch {}
+  if (ids.length) clearHomeMemo();
   renderList();
   if (failed.length) toast(`読み込めなかったファイル：${failed.join("、")}（m4a形式で試してください）`, 5000);
   if (ids.length === 1) openDetail(ids[0]);
