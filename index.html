@@ -896,7 +896,6 @@ function paintDetailMode() {
   $("dMemo").placeholder = custom ? "例：後輩に報告書の書き方の社内ルールを教えてもらった会話。ルール・手順・注意点を、あとで見返して書けるように整理してほしい" : sem ? "例：〇〇学会 ランチョンセミナー／△△大学 □□先生"
     : deal ? "例：〇〇ホーム 再見積もりの説明／担当 奥田さん"
     : visit ? "例：〇〇病院 泌尿器科 山田先生／新規処方のお願い" : "例：〇〇病院 勉強会打ち合わせ／山田先生・佐藤さん";
-  $("dMemo").style.minHeight = custom ? "122px" : "52px";   // カスタムは状況を書くので2行分広く
   $("meetFields").classList.toggle("hidden", sem || deal || visit || custom); $("customFields").classList.toggle("hidden", !custom); $("semFields").classList.toggle("hidden", !sem); $("dealFields").classList.toggle("hidden", !deal); $("visitFields").classList.toggle("hidden", !visit);
   $("saveBtn").textContent = sem ? "Notionのセミナーノートに保存" : "Notionに保存";
 }
