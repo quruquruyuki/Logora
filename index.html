@@ -1045,10 +1045,9 @@ async function transcribeAll(force) {
   const segs = await getSegments(cur.id);
   if (force) for (const s of segs) { s.text=null; await putSegment(s); }
   let done = segs.filter(s=>s.text!==null).length;
-  for (const s of segs) {
-    if (s.text !== null) continue;
-    if (!s.blob) { s.text = ""; await putSegment(s); done++; continue; }   // 読めなくなった音声は飛ばす
-    setProg(done/(segs.length+1), `文字起こし中… ${done+1}／${segs.length}`);
+  const showProg = () => setProg(done/(segs.length+1), `文字起こし中… ${Math.min(done+1, segs.length)}／${segs.length}`);
+  const one = async s => {
+    if (!s.blob) { s.text = ""; await putSegment(s); done++; return; }   // 読めなくなった音声は飛ばす
     const fd = new FormData();
     const ext = (s.mime||"").includes("webm")?"webm":(s.name?.split(".").pop()||"m4a");
     fd.append("action","transcribe"); fd.append("engine",S.tEngine); fd.append("hint", hintFor(modeOf(cur)));
@@ -1060,11 +1059,22 @@ async function transcribeAll(force) {
     let d, tries=0;
     while (true) {
       try { d = await api(fd, true); break; }
-      catch (e) { if (++tries>=2) throw e; await new Promise(r=>setTimeout(r,2000)); }
+      catch (e) { if (++tries>=3) throw e; await new Promise(r=>setTimeout(r,2000*tries)); }
     }
-    s.text = applyDict((d.text||"").trim()); await putSegment(s); done++;
+    s.text = applyDict((d.text||"").trim()); await putSegment(s); done++; showProg();
     addCost("t", d.usd); await putMeeting(cur);
-  }
+  };
+  // 3ファイルずつ同時に送って待ち時間を短くする（終わったファイルは保存済みなので、止まっても続きから）
+  const queue = segs.filter(s => s.text === null);
+  showProg();
+  // 1つ失敗したら新しく送るのはやめ、送信中のものが終わるのを待ってから止める（同じファイルを二重に送らない）
+  let err = null;
+  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => {
+    while (queue.length && !err) {
+      try { await one(queue.shift()); } catch (e) { err = err || e; }
+    }
+  }));
+  if (err) throw err;
   cur.transcript = segs.map(s=>s.text).filter(Boolean).join("\n");
   $("dTranscript").value = cur.transcript;
   await putMeeting(cur);
@@ -1086,13 +1096,42 @@ function needMemo() {
   if (modeOf(cur)!=="custom" || $("dMemo").value.trim()) return false;
   toast("カスタムは「状況とまとめ方」を書いてから押してください", 3500); $("dMemo").focus(); return true;
 }
+// 文字起こし・まとめの実行。iPhoneは画面が消えたり別のアプリに切り替えるとページを止めるので、
+// 実行中は画面を消さないようにし、それでも止まったら画面に戻ったときに自動で続きから再開する
+let job = null;   // { id, hidden, retries }
+async function runJob(force) {
+  const id = cur.id;
+  job = job?.id === id ? job : { id, hidden:false, retries:0 };
+  busy(true);
+  let lock = null; try { lock = await navigator.wakeLock?.request("screen"); } catch {}
+  try { await transcribeAll(force); await summarizeNow(); job = null; }
+  catch (e) {
+    if (job?.hidden && job.retries < 5) {           // 途中で画面が消えた・アプリを切り替えたことによる中断
+      job.retries++; job.hidden = false;
+      $("progText").textContent = "中断されました。画面に戻ったら自動で続きから再開します…";
+      if (document.visibilityState === "visible") setTimeout(() => resumeJob(), 1500);
+    } else {
+      job = null; cur.status="エラー"; await putMeeting(cur);
+      $("progText").textContent="エラー："+e.message+"（もう一度押すと続きから再開します）";
+    }
+  }
+  try { await lock?.release(); } catch {}
+  busy(false);
+}
+function resumeJob() {
+  if (!job || cur?.id !== job.id || $("detail").classList.contains("hidden") || $("runBtn").disabled) return;
+  runJob(false);
+}
+document.addEventListener("visibilitychange", () => {
+  if (!job) return;
+  if (document.visibilityState === "hidden") { job.hidden = true; return; }
+  if (!$("runBtn").disabled) setTimeout(() => resumeJob(), 1500);   // すでにエラーで止まっていたら再開
+  else navigator.wakeLock?.request("screen").catch(() => {});       // まだ動いていれば画面の消灯防止をかけ直す
+});
 $("runBtn").onclick = async () => {
   if (needMemo()) return;
   if (cur.result && !confirm("文字起こしからやり直しますか？")) return;
-  busy(true);
-  try { await transcribeAll(!!cur.result); await summarizeNow(); }
-  catch (e) { cur.status="エラー"; await putMeeting(cur); $("progText").textContent="エラー："+e.message+"（もう一度押すと続きから再開します）"; }
-  busy(false);
+  job = null; await runJob(!!cur.result);
 };
 $("resumBtn").onclick = async () => { if (needMemo()) return; busy(true); try { await summarizeNow(); } catch(e){ $("progText").textContent="エラー："+e.message; } busy(false); };
 
