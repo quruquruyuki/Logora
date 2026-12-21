@@ -191,9 +191,14 @@
       <label>質疑応答（「Q. 質問」の次の行に「A. 回答」）</label><textarea id="zQa"></textarea>
       <label>面談で使えるポイント（1行に1つ）</label><textarea id="zTips"></textarea>
       </div>
+      <label style="display:flex;justify-content:space-between;align-items:flex-end;gap:8px">保存先（Notionのデータベース）<a href="#" id="dbReload" style="font-size:13px;white-space:nowrap">一覧を更新</a></label>
+      <select id="dDb"></select>
       <div class="row">
         <button id="resumBtn">要約だけ作り直す</button>
-        <button class="primary" id="saveBtn">Notionに保存</button>
+        <button id="saveBtn">Notionに保存</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="saveBoth" style="flex:1">音声も一緒にNotionに保存</button>
       </div>
       <div class="hint" id="notionLink" style="text-align:center;margin-top:10px"></div>
     </div>
@@ -352,7 +357,7 @@ async function deleteMeeting(id) {
 
 // ===== 設定をSupabaseに保存（Safariのデータを消しても残るように） =====
 // app="minutes" はこのアプリの設定、app="shared" は他のアプリとも共通で使う設定（ユーザー辞書）
-const PREF_KEYS = ["hint", "hintSem", "seg", "tEngine", "sEngine", "mode"];
+const PREF_KEYS = ["hint", "hintSem", "seg", "tEngine", "sEngine", "mode", "dbByMode", "dbList"];
 async function loadPrefs() {
   try {
     const { data, error } = await sb.from("user_prefs").select("app,data").in("app", ["minutes", "shared"]);
@@ -790,25 +795,9 @@ $("saveAllAudio").onclick = async () => {
 $("attachNotion").onclick = async () => {
   const pageId = notionPageOf(cur);
   if (!pageId) return toast("先に「Notionに保存」を押してください", 3500);
-  const segs = (await getSegments(cur.id)).filter(s => s.blob);
-  if (!segs.length) return toast("保存できる音声がありません");
-  const big = segs.filter(s => s.blob.size > 5*1024*1024);
-  if (big.length) return toast(`5MBを超える音声が${big.length}件あるため保存できません`, 4000);
   busy(true);
-  const files = [];
-  try {
-    for (let i = 0; i < segs.length; i++) {
-      busyShow("Notionに音声を保存しています", i/(segs.length+1), `${i+1}／${segs.length}`);
-      const s = segs[i], fd = new FormData();
-      fd.append("action", "upload");
-      fd.append("file", new File([s.blob], segName(i, segs.length, s), { type: s.blob.type || s.mime || "audio/mp4" }));
-      files.push(await api(fd, true));
-    }
-    busyShow("Notionに音声を保存しています", segs.length/(segs.length+1), "ページに付けています");
-    await api({ action:"setAudio", page:pageId, files });
-    cur.notionAudio = true; await putMeeting(cur);
-    toast(`Notionの「音声」に${files.length}件保存しました`);
-  } catch (e) { toast(`音声を保存できませんでした：${e.message}`, 5000); }
+  try { const a = await saveAudio(pageId); toast(`Notionの${audioWhere(a.where)}に音声${a.n}件を保存しました`, 3500); }
+  catch (e) { toast(`音声を保存できませんでした：${e.message}`, 5000); }
   busyHide(); busy(false);
 };
 
@@ -839,7 +828,7 @@ $("back").onclick = () => { show("home"); renderList(); };
 async function openDetail(id) {
   cur = await getMeeting(id);
   if (combined?.id !== id) { combined = null; $("saveAllAudio").textContent = "1つのファイルにまとめて保存"; }
-  $("audioHint").textContent = "スマホ：1つのMP3にまとめて「ファイル」へ保存／Notion：5分ごとの音声をページの「音声」プロパティに保存（無料プランの5MB制限に収まる）"; const segs = await getSegments(id);
+  $("audioHint").textContent = "スマホ：1つのMP3にまとめて「ファイル」へ保存／Notion：5分ごとの音声をページの「音声」に保存（無料プランの5MB制限に収まる）"; const segs = await getSegments(id);
   const d = new Date(cur.createdAt);
   $("dTitle").textContent = cur.result?.title || cur.title || "無題の録音";
   showMeta(segs.length);
@@ -848,6 +837,7 @@ async function openDetail(id) {
     if (modeOf(cur)==="visit" && !v) sel.insertAdjacentHTML("beforeend", '<option value="visit">面談（以前の記録）</option>');
     if (modeOf(cur)!=="visit" && v) v.remove(); }
   $("dMode").value = modeOf(cur); $("dQuality").value = qualityOf(cur); paintDetailMode();
+  if (!(S.dbList||[]).length) loadDbs().then(fillDbSelect).catch(()=>{});
   $("dTranscript").value = cur.transcript || segs.filter(s=>s.text).map(s=>s.text).join("\n");
   $("prog").classList.add("hidden"); $("progText").textContent="";
   $("runBtn").textContent = cur.result ? "最初から作り直す" : "文字起こしして議事録を作る";
@@ -901,8 +891,45 @@ function paintDetailMode() {
     : visit ? "例：〇〇病院 泌尿器科 山田先生／新規処方のお願い" : "例：〇〇病院 勉強会打ち合わせ／山田先生・佐藤さん";
   $("dMemo").style.minHeight = custom ? "122px" : "52px";   // カスタムは状況を書くので2行分広く
   $("meetFields").classList.toggle("hidden", sem || deal || visit || custom); $("customFields").classList.toggle("hidden", !custom); $("semFields").classList.toggle("hidden", !sem); $("dealFields").classList.toggle("hidden", !deal); $("visitFields").classList.toggle("hidden", !visit);
-  $("saveBtn").textContent = sem ? "Notionのセミナーノートに保存" : "Notionに保存";
+  fillDbSelect();
 }
+
+// ===== 保存先のデータベース =====
+// 種類ごとに最後に選んだデータベースを覚える（ほかの端末とも共有）。選んでいなければ標準の保存先
+const DEFAULT_DB = { seminar:{ id:"41a85790-2406-8160-a503-000b3ff716d6", title:"セミナーノート" }, other:{ id:"41a85790-2406-818c-9fb4-000b58841972", title:"議事録アプリ" } };
+const defaultDb = md => (md==="seminar" ? DEFAULT_DB.seminar : DEFAULT_DB.other).id;
+const chosenDb = m => (S.dbByMode||{})[modeOf(m)] || defaultDb(modeOf(m));
+let dbLoading = null;
+async function loadDbs(force) {
+  if (!force && (S.dbList||[]).length) return;
+  dbLoading = dbLoading || api({ action:"listDbs" }).then(d => {
+    S.dbList = d.dbs || []; localStorage.setItem("minutes-settings", JSON.stringify(S)); savePrefs().catch(()=>{});
+  }).finally(() => { dbLoading = null; });
+  await dbLoading;
+}
+function fillDbSelect() {
+  if (!cur) return;
+  const sel = $("dDb"), want = chosenDb(cur);
+  const list = [...(S.dbList||[])];
+  for (const d of [DEFAULT_DB.other, DEFAULT_DB.seminar]) if (!list.some(x=>x.id===d.id)) list.push(d);
+  if (cur.notionDs && !list.some(x=>x.id===cur.notionDs)) list.push({ id:cur.notionDs, title:"（前に保存したデータベース）" });
+  if (!list.some(x=>x.id===want)) list.push({ id:want, title:"（選んでいたデータベース）" });
+  sel.innerHTML = "";
+  for (const d of list) { const o = document.createElement("option"); o.value = d.id; o.textContent = d.title; sel.appendChild(o); }
+  sel.value = want;
+}
+$("dDb").onchange = async () => {
+  S.dbByMode = { ...(S.dbByMode||{}), [modeOf(cur)]: $("dDb").value };
+  localStorage.setItem("minutes-settings", JSON.stringify(S)); savePrefs().catch(()=>{});
+  if (notionPageOf(cur) && (cur.notionDs || defaultDb(modeOf(cur))) !== $("dDb").value)
+    toast("次に保存すると、選んだデータベースに新しいページを作ります", 3500);
+};
+$("dbReload").onclick = async e => {
+  e.preventDefault(); $("dbReload").textContent = "読み込み中…";
+  try { await loadDbs(true); fillDbSelect(); toast(`${(S.dbList||[]).length}件のデータベースが見つかりました`); }
+  catch (err) { toast("一覧を読めませんでした："+err.message, 4000); }
+  $("dbReload").textContent = "一覧を更新";
+};
 $("dQuality").onchange = async () => { cur.quality = $("dQuality").value; await putMeeting(cur); };
 $("dMode").onchange = async () => {
   cur.mode = $("dMode").value; await putMeeting(cur); $("dQuality").value = qualityOf(cur); paintDetailMode();
@@ -1017,7 +1044,7 @@ async function api(body, isForm=false) {
 }
 
 const setProg = (p, text) => { $("prog").classList.remove("hidden"); $("prog").firstElementChild.style.width=(p*100)+"%"; $("progText").textContent=text; };
-const busy = b => ["runBtn","resumBtn","saveBtn","back"].forEach(id=>$(id).disabled=b);
+const busy = b => ["runBtn","resumBtn","saveBtn","saveBoth","attachNotion","back"].forEach(id=>$(id).disabled=b);
 
 const audioSeconds = blob => new Promise(res => {
   const a = new Audio(); a.preload="metadata"; a.src = URL.createObjectURL(blob);
@@ -1140,17 +1167,58 @@ $("runBtn").onclick = async () => {
 $("resumBtn").onclick = async () => { if (needMemo()) return; busy(true); try { await summarizeNow(); } catch(e){ $("progText").textContent="エラー："+e.message; } busy(false); };
 
 const notionPageOf = m => m.notionPageId || (m.notionUrl || "").match(/([0-9a-f]{32})(?:[?#]|$)/i)?.[1] || "";
+// 文章をNotionに保存する。同じデータベースに保存済みなら同じページを上書き、別のデータベースを選んだら新しいページを作る
+async function saveText() {
+  const ds = $("dDb").value || chosenDb(cur);
+  const sameDb = (cur.notionDs || defaultDb(modeOf(cur))) === ds;
+  const pageId = sameDb ? notionPageOf(cur) : "";
+  if (pageId && !confirm("Notionの同じページを、今の内容で上書きします。よろしいですか？")) return null;
+  cur.result = readResult(); cur.dateTime = $("rDate").value || recDT(cur); cur.date = cur.dateTime.slice(0,10); cur.transcript = $("dTranscript").value.trim();
+  busyShow("Notionに保存しています", .1, "文章");
+  const d = await api({ action:"save", pageId, dsId:ds, mode:modeOf(cur), memo:cur.memo||"", result:cur.result, transcript:cur.transcript, date:notionDate(cur.dateTime), duration:cur.duration?fmt(cur.duration):"" });
+  if (!sameDb) cur.notionAudio = false;
+  cur.notionUrl = d.url; cur.notionPageId = d.id; cur.notionDs = d.ds || ds; cur.status="保存済み"; await putMeeting(cur);
+  $("notionLink").innerHTML = `<a href="${d.url}" target="_blank">Notionで開く</a>`;
+  return d.id;
+}
+// 5分ごとの音声をNotionに送り、ページに付ける（データベースにファイルの項目があればそこ、なければ本文の最後）
+async function saveAudio(pageId) {
+  const segs = (await getSegments(cur.id)).filter(s => s.blob);
+  if (!segs.length) throw new Error("保存できる音声がありません");
+  const big = segs.filter(s => s.blob.size > 5*1024*1024);
+  if (big.length) throw new Error(`5MBを超える音声が${big.length}件あるため保存できません`);
+  const files = [];
+  for (let i = 0; i < segs.length; i++) {
+    busyShow("Notionに音声を保存しています", (i+1)/(segs.length+2), `${i+1}／${segs.length}`);
+    const s = segs[i], fd = new FormData();
+    fd.append("action", "upload");
+    fd.append("file", new File([s.blob], segName(i, segs.length, s), { type: s.blob.type || s.mime || "audio/mp4" }));
+    files.push(await api(fd, true));
+  }
+  busyShow("Notionに音声を保存しています", (segs.length+1)/(segs.length+2), "ページに付けています");
+  const r = await api({ action:"setAudio", page:pageId, files });
+  cur.notionAudio = true; await putMeeting(cur);
+  return { n: files.length, where: r.where };
+}
+const audioWhere = w => w && w !== "本文" ? `「${w}」` : "ページの最後";
 $("saveBtn").onclick = async () => {
-  const pageId = notionPageOf(cur);
-  if (pageId && !confirm("Notionの同じページを、今の内容で上書きします。よろしいですか？（音声はそのまま残ります）")) return;
-  busy(true); $("saveBtn").textContent="保存中…";
+  busy(true);
+  try { if (await saveText()) toast("Notionに保存しました"); }
+  catch (e) { toast("保存できませんでした："+e.message, 4000); }
+  busyHide(); paintDetailMode(); busy(false);
+};
+$("saveBoth").onclick = async () => {
+  busy(true);
+  let step = "文章";
   try {
-    cur.result = readResult(); cur.dateTime = $("rDate").value || recDT(cur); cur.date = cur.dateTime.slice(0,10); cur.transcript = $("dTranscript").value.trim();
-    const d = await api({ action:"save", pageId, mode:modeOf(cur), memo:cur.memo||"", result:cur.result, transcript:cur.transcript, date:notionDate(cur.dateTime), duration:cur.duration?fmt(cur.duration):"" });
-    cur.notionUrl = d.url; cur.notionPageId = d.id; cur.status="保存済み"; await putMeeting(cur);
-    $("notionLink").innerHTML = `<a href="${d.url}" target="_blank">Notionで開く</a>`; toast("Notionに保存しました");
-  } catch (e) { toast("保存できませんでした："+e.message, 4000); }
-  paintDetailMode(); busy(false);
+    const pageId = await saveText();
+    if (pageId) {
+      step = "音声";
+      const a = await saveAudio(pageId);
+      toast(`文章と音声${a.n}件をNotionに保存しました（音声は${audioWhere(a.where)}）`, 3500);
+    }
+  } catch (e) { toast(`${step}を保存できませんでした：${e.message}`, 5000); }
+  busyHide(); paintDetailMode(); busy(false);
 };
 
 $("delBtn").onclick = async () => {

@@ -102,6 +102,7 @@ Deno.serve(async (req) => {
     if (body.action === "summarize") return json(await summarize(body));
     if (body.action === "save") return json(await saveToNotion(body));
     if (body.action === "setAudio") return json(await setAudio(body));
+    if (body.action === "listDbs") return json(await listDbs());
     return json({ error: "不明な処理" }, 400);
   } catch (e) {
     return json({ error: String((e as Error).message ?? e) }, 500);
@@ -389,10 +390,57 @@ async function notion(path: string, method: string, body: unknown) {
   return d;
 }
 
+// ---------- 保存先データベース ----------
+// 連携（個人アプリ連携）がつながっているデータベースの一覧
+async function listDbs() {
+  const out: { id: string; title: string }[] = [];
+  let cursor: string | undefined;
+  do {
+    const r = await notion("search", "POST", { filter: { property: "object", value: "data_source" }, page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) });
+    for (const d of r.results ?? []) {
+      if (d.archived || d.in_trash) continue;
+      out.push({ id: d.id, title: (d.title ?? []).map((t: any) => t.plain_text).join("") || "（名前なし）" });
+    }
+    cursor = r.has_more ? r.next_cursor : undefined;
+  } while (cursor);
+  out.sort((a, b) => a.title.localeCompare(b.title, "ja"));
+  return { dbs: out };
+}
+
+// データベースの項目（プロパティ）の名前と種類
+const schemaCache: Record<string, Record<string, string>> = {};
+async function schemaOf(dsId: string) {
+  if (schemaCache[dsId]) return schemaCache[dsId];
+  const d = await notion(`data_sources/${dsId}`, "GET", undefined);
+  const m: Record<string, string> = {};
+  for (const [name, p] of Object.entries(d.properties ?? {})) m[name] = (p as any).type;
+  return (schemaCache[dsId] = m);
+}
+// 保存したい内容を、そのデータベースにある項目に合わせて入れる（ない項目は入れない）
+type Fields = { title: string; date?: string; speaker?: string; keywords?: string[]; genre?: string };
+async function mapProps(dsId: string, f: Fields) {
+  const sc = await schemaOf(dsId);
+  const find = (type: string, prefer: string[]) => prefer.find((n) => sc[n] === type) ?? Object.keys(sc).find((n) => sc[n] === type);
+  const props: any = {};
+  const t = find("title", ["名前", "タイトル", "Name"]);
+  if (t) props[t] = { title: rt(f.title.slice(0, 1900)) };
+  const d = find("date", ["日付", "日時", "Date"]);
+  if (d && f.date) props[d] = { date: { start: f.date } };
+  if (f.speaker !== undefined && sc["演者"] === "rich_text") props["演者"] = { rich_text: rt(f.speaker.slice(0, 1900)) };
+  if (f.keywords && sc["キーワード"] === "multi_select") props["キーワード"] = { multi_select: f.keywords.map((name) => ({ name })) };
+  if (f.genre) {
+    if (sc["ジャンル"] === "select") props["ジャンル"] = { select: { name: f.genre.slice(0, 90) } };
+    else if (sc["ジャンル"] === "multi_select") props["ジャンル"] = { multi_select: [{ name: f.genre.slice(0, 90) }] };
+    else if (sc["ジャンル"] === "rich_text") props["ジャンル"] = { rich_text: rt(f.genre) };
+  }
+  return props;
+}
+
 // ページを作り、100ブロックを超える分は後から足す。pageId があれば同じページを上書きする
-async function createPage(dataSourceId: string, properties: any, blocks: any[], pageId = "") {
+async function createPage(dataSourceId: string, fields: Fields, blocks: any[], pageId = "") {
+  const properties = await mapProps(dataSourceId, fields);
   if (pageId) {
-    try { return await overwritePage(pageId, properties, blocks); }
+    try { return { ...(await overwritePage(pageId, properties, blocks)), ds: dataSourceId }; }
     catch (e) { if (!/Could not find|archived|in trash/i.test(String((e as Error).message))) throw e; } // ページが消されていたら新しく作る
   }
   const page = await notion("pages", "POST", {
@@ -403,7 +451,7 @@ async function createPage(dataSourceId: string, properties: any, blocks: any[], 
   for (let i = 100; i < blocks.length; i += 100) {
     await notion(`blocks/${page.id}/children`, "PATCH", { children: blocks.slice(i, i + 100) });
   }
-  return { url: page.url, id: page.id };
+  return { url: page.url, id: page.id, ds: dataSourceId };
 }
 
 // 2回目以降の保存：プロパティ（音声以外）と本文を最新の内容に置き換える。本文に置いた音声（以前の方式）は残す
@@ -449,9 +497,32 @@ async function setAudio(body: any) {
   const pageId = String(body.page ?? "").replace(/-/g, "");
   if (!/^[0-9a-f]{32}$/i.test(pageId)) throw new Error("保存先のページがありません");
   const files = (body.files ?? []).map((f: any) => ({ type: "file_upload", file_upload: { id: f.id }, name: String(f.name).slice(0, 100) }));
-  await notion(`pages/${pageId}`, "PATCH", { properties: { "音声": { files } } });
-  return { ok: true };
+  // 保存先のデータベースにファイルの項目（「音声」を優先）があればそこへ、なければページの本文の最後に置く
+  const page = await notion(`pages/${pageId}`, "GET", undefined);
+  const ds = page.parent?.data_source_id;
+  const sc = ds ? await schemaOf(ds) : {};
+  const prop = sc["音声"] === "files" ? "音声" : Object.keys(sc).find((n) => sc[n] === "files");
+  if (prop) {
+    await notion(`pages/${pageId}`, "PATCH", { properties: { [prop]: { files } } });
+    return { ok: true, where: prop };
+  }
+  // 本文に置くときは、前に置いた音声を消してから置き直す（保存し直しても二重にならない）
+  let cursor = "";
+  do {
+    const r = await notion(`blocks/${pageId}/children?page_size=100${cursor ? `&start_cursor=${cursor}` : ""}`, "GET", undefined);
+    for (const b of r.results ?? []) {
+      const isHead = b.type === "heading_2" && (b.heading_2?.rich_text ?? []).map((t: any) => t.plain_text).join("") === "音声";
+      if (b.type === "audio" || isHead) await notion(`blocks/${b.id}`, "DELETE", undefined);
+    }
+    cursor = r.has_more ? r.next_cursor : "";
+  } while (cursor);
+  const blocks = [h2("音声"), ...files.map((f: any) => ({ object: "block", type: "audio", audio: { type: "file_upload", file_upload: { id: f.file_upload.id } } }))];
+  for (let i = 0; i < blocks.length; i += 100) await notion(`blocks/${pageId}/children`, "PATCH", { children: blocks.slice(i, i + 100) });
+  return { ok: true, where: "本文" };
 }
+// 保存先：アプリで選んだデータベース。選んでいなければ種類ごとの標準
+const target = (body: any, fallback: string) => String(body.dsId || "").trim() || fallback;
+const today = () => new Date().toISOString().slice(0, 10);
 const todoBlocks = (todos: any[]) => todos.map((t) => {
   const extra = [t.owner && `担当: ${t.owner}`, t.due && `期限: ${t.due}`].filter(Boolean).join(" / ");
   return todo(extra ? `${t.task}（${extra}）` : t.task);
@@ -474,11 +545,8 @@ async function saveSeminar(body: any) {
   if (transcript) blocks.push(h2("文字起こし全文"), ...chunk(transcript).map(para));
 
   const kw = [...new Set((x.keywords ?? []).map((k: string) => String(k).replace(/,/g, " ").trim().slice(0, 90)).filter(Boolean))].slice(0, 10);
-  return createPage(SEMINAR_DS(), {
-    "名前": { title: rt(x.title || "セミナーノート") },
-    "日付": { date: { start: date || new Date().toISOString().slice(0, 10) } },
-    "演者": { rich_text: rt((x.speaker || "").slice(0, 1900)) },
-    "キーワード": { multi_select: kw.map((name) => ({ name })) },
+  return createPage(target(body, SEMINAR_DS()), {
+    title: x.title || "セミナーノート", date: date || today(), speaker: x.speaker || "", keywords: kw as string[], genre: "セミナー",
   }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
 }
 
@@ -499,10 +567,7 @@ async function saveDeal(body: any) {
   }
   if (x.todos?.length) blocks.push(h2("確認・検討すること"), ...todoBlocks(x.todos));
   if (transcript) blocks.push(h2("文字起こし全文"), ...chunk(transcript).map(para));
-  return createPage(MINUTES_DS(), {
-    "名前": { title: rt(x.title || "商談") },
-    "日付": { date: { start: date || new Date().toISOString().slice(0, 10) } },
-  }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
+  return createPage(target(body, MINUTES_DS()), { title: x.title || "商談", date: date || today(), genre: "商談" }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
 }
 
 // MR面談：議事録と同じデータベースに、面談向けの項目で保存する
@@ -520,10 +585,7 @@ async function saveVisit(body: any) {
   if (x.next?.length) blocks.push(h2("次回の提案・アクション"), ...x.next.map(li));
   if (x.veeva) blocks.push(h2("Veeva用の記録文"), ...chunk(x.veeva).map(para));
   if (transcript) blocks.push(h2("文字起こし全文"), ...chunk(transcript).map(para));
-  return createPage(MINUTES_DS(), {
-    "名前": { title: rt(x.title || "面談") },
-    "日付": { date: { start: date || new Date().toISOString().slice(0, 10) } },
-  }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
+  return createPage(target(body, MINUTES_DS()), { title: x.title || "面談", date: date || today(), genre: "面談" }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
 }
 
 // カスタム：議事録と同じデータベースに、AIが状況に合わせて立てた見出しで保存する
@@ -538,10 +600,7 @@ async function saveCustom(body: any) {
   if (sections.length) blocks.push(...sections.flatMap((t: any) => [h2(t.heading || "内容"), ...(t.points ?? []).map(li)]));
   if (x.todos?.length) blocks.push(h2("やること・確認すること"), ...todoBlocks(x.todos));
   if (transcript) blocks.push(h2("文字起こし全文"), ...chunk(transcript).map(para));
-  return createPage(MINUTES_DS(), {
-    "名前": { title: rt(x.title || "ノート") },
-    "日付": { date: { start: date || new Date().toISOString().slice(0, 10) } },
-  }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
+  return createPage(target(body, MINUTES_DS()), { title: x.title || "ノート", date: date || today(), genre: x.genre || "" }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
 }
 
 async function saveToNotion(body: any) {
@@ -559,8 +618,5 @@ async function saveToNotion(body: any) {
   if (x.decisions?.length) blocks.push(h2("決定事項"), ...x.decisions.map(li));
   if (x.todos?.length) blocks.push(h2("ToDo"), ...todoBlocks(x.todos));
   if (transcript) blocks.push(h2("文字起こし全文"), ...chunk(transcript).map(para));
-  return createPage(MINUTES_DS(), {
-    "名前": { title: rt(x.title || "議事録") },
-    "日付": { date: { start: date || new Date().toISOString().slice(0, 10) } },
-  }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
+  return createPage(target(body, MINUTES_DS()), { title: x.title || "議事録", date: date || today(), genre: x.genre || "" }, blocks, String(body.pageId ?? "").replace(/-/g, ""));
 }
