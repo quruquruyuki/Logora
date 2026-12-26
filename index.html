@@ -1235,23 +1235,26 @@ async function saveAudio(pageId) {
   return { n: files.length, where: r.where };
 }
 const audioWhere = w => w && w !== "本文" ? `「${w}」` : "ページの最後";
+// 共通の動き（/motion/motion.js）。読み込めなかったときは何もしない
+const mBusy = btn => window.Motion ? window.Motion.busy(btn) : { done: async()=>{}, fail: async()=>{}, stop: ()=>{} };
 $("saveBtn").onclick = async () => {
-  busy(true);
-  try { if (await saveText()) toast("Notionに保存しました"); }
-  catch (e) { toast("保存できませんでした："+e.message, 4000); }
+  busy(true); const mb = mBusy($("saveBtn"));
+  try { if (await saveText()) { await mb.done(); toast("Notionに保存しました"); } else mb.stop(); }
+  catch (e) { await mb.fail(); toast("保存できませんでした："+e.message, 4000); }
   busyHide(); paintDetailMode(); busy(false);
 };
 $("saveBoth").onclick = async () => {
-  busy(true);
+  busy(true); const mb = mBusy($("saveBoth"));
   let step = "文章";
   try {
     const pageId = await saveText();
     if (pageId) {
       step = "音声";
       const a = await saveAudio(pageId);
+      await mb.done();
       toast(`文章と音声${a.n}件をNotionに保存しました（音声は${audioWhere(a.where)}）`, 3500);
-    }
-  } catch (e) { toast(`${step}を保存できませんでした：${e.message}`, 5000); }
+    } else mb.stop();
+  } catch (e) { await mb.fail(); toast(`${step}を保存できませんでした：${e.message}`, 5000); }
   busyHide(); paintDetailMode(); busy(false);
 };
 
@@ -1279,7 +1282,7 @@ $("loginForm").onsubmit = async e => {
   e.preventDefault(); $("lBtn").disabled = true; $("lMsg").textContent = "";
   const { error } = await sb.auth.signInWithPassword({ email:$("lEmail").value.trim(), password:$("lPass").value });
   $("lBtn").disabled = false;
-  if (error) { $("lMsg").textContent = "ログインできませんでした：" + error.message; return; }
+  if (error) { $("lMsg").textContent = "ログインできませんでした：" + error.message; window.Motion?.shake($("loginForm")); return; }
   $("lPass").value = ""; show("home"); renderList(); loadRate(); loadPrefs();
 };
 $("sLogout").onclick = async () => { await sb.auth.signOut(); $("settings").close(); show("login"); };
